@@ -11,7 +11,9 @@ import requests
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 16 * 1024  # أقصى حجم للطلب: 16 كيلوبايت
+
+# الحد الأقصى لحجم الطلب كاملاً: صورتان بحد 5 ميغابايت لكل واحدة مع بقية الحقول
+app.config["MAX_CONTENT_LENGTH"] = 11 * 1024 * 1024
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,7 +30,10 @@ PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 
 API = f"https://api.telegram.org/bot{TOKEN}"
 YEMEN_TZ = timezone(timedelta(hours=3))
+
 MAX_FIELD_LEN = 200
+MAX_IMAGE_SIZE = 5 * 1024 * 1024
+TELEGRAM_TIMEOUT = 40
 
 RATE_LIMIT = 5        # أقصى عدد طلبات تسجيل
 RATE_WINDOW = 60      # خلال هذه المدة بالثواني
@@ -46,6 +51,7 @@ GRADES = {
         "الأول الثانوي", "الثاني الثانوي", "الثالث الثانوي",
     },
 }
+SECONDARY = "التعليم الثانوي"
 
 FIELD_LABELS = [
     ("name", "الاسم الرباعي"),
@@ -58,7 +64,6 @@ FIELD_LABELS = [
 ]
 
 session = requests.Session()
-
 _hits = defaultdict(deque)
 _hits_lock = threading.Lock()
 
@@ -70,18 +75,22 @@ class TelegramError(Exception):
 # ===== الحماية من الإساءة =====
 
 def client_ip():
-    # Render يمرر عنوان الزائر في X-Forwarded-For
+    # Render يضيف عنوان الزائر الحقيقي في نهاية القائمة، والبداية يمكن تزويرها
     forwarded = request.headers.get("X-Forwarded-For", "")
-    return forwarded.split(",")[0].strip() or request.remote_addr or "unknown"
+    if forwarded:
+        return forwarded.split(",")[-1].strip()
+    return request.remote_addr or "unknown"
 
 
 def is_rate_limited(ip):
     now = time.monotonic()
+
     with _hits_lock:
-        if len(_hits) > 10000:  # تنظيف الذاكرة إذا كبرت
+        if len(_hits) > 10000:
             _hits.clear()
 
         q = _hits[ip]
+
         while q and now - q[0] > RATE_WINDOW:
             q.popleft()
 
@@ -92,7 +101,7 @@ def is_rate_limited(ip):
         return False
 
 
-# ===== أدوات التحقق =====
+# ===== التحقق من البيانات النصية =====
 
 def clean_text(value):
     if value is None:
@@ -117,7 +126,9 @@ def validate_registration(data):
     for key, label in FIELD_LABELS:
         if key == "phone":
             continue
+
         cleaned[key] = clean_text(data.get(key))
+
         if not cleaned[key]:
             errors[key] = f"{label} مطلوب"
 
@@ -126,12 +137,14 @@ def validate_registration(data):
         errors["name"] = "يرجى كتابة الاسم الرباعي كاملاً بدون أرقام"
 
     cleaned["phone"] = normalize_phone(data.get("phone"))
+
     if not cleaned["phone"]:
         errors["phone"] = "رقم الواتساب مطلوب"
     elif not PHONE_RE.fullmatch(cleaned["phone"]):
         errors["phone"] = "رقم الواتساب غير صحيح"
 
     stage = cleaned.get("stage", "")
+
     if stage and stage not in GRADES:
         errors["stage"] = "المرحلة غير صحيحة"
     elif stage and cleaned.get("grade") not in GRADES[stage]:
@@ -140,21 +153,74 @@ def validate_registration(data):
     return cleaned, errors
 
 
+def is_consent_given(value):
+    # الـ checkbox يرسل "on" افتراضياً، وقد نرسل "true" من الواجهة
+    return value in ("true", "on")
+
+
+# ===== التحقق من الصور =====
+
+def inspect_image(file, label):
+    if not file or not file.filename:
+        return None, f"{label} مطلوبة"
+
+    content = file.read(MAX_IMAGE_SIZE + 1)
+    file.seek(0)
+
+    if not content:
+        return None, f"{label} فارغة"
+
+    if len(content) > MAX_IMAGE_SIZE:
+        return None, f"حجم {label} أكبر من 5 ميغابايت"
+
+    if content.startswith(b"\xff\xd8\xff"):
+        mime, ext = "image/jpeg", "jpg"
+    elif content.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime, ext = "image/png", "png"
+    elif len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        mime, ext = "image/webp", "webp"
+    else:
+        return None, "صيغة الصورة غير مدعومة. استخدم JPG أو PNG أو WEBP"
+
+    return {"data": content, "mime": mime, "filename": f"image.{ext}"}, None
+
+
 # ===== تيليجرام =====
 
-def send_message(chat_id, text):
+def telegram_request(method, data=None, files=None):
+    if not TOKEN:
+        raise TelegramError("BOT_TOKEN missing")
+
     try:
         response = session.post(
-            f"{API}/sendMessage",
-            json={"chat_id": chat_id, "text": text[:4096]},
-            timeout=20,
+            f"{API}/{method}",
+            data=data,
+            files=files,
+            timeout=TELEGRAM_TIMEOUT,
         )
         result = response.json()
     except (requests.RequestException, ValueError) as error:
         raise TelegramError(str(error)) from error
 
     if not result.get("ok"):
-        raise TelegramError(result.get("description", "unknown error"))
+        raise TelegramError(result.get("description", "Telegram error"))
+
+    return result
+
+
+def send_message(chat_id, text):
+    telegram_request(
+        "sendMessage",
+        data={"chat_id": chat_id, "text": text[:4096]},
+    )
+
+
+def send_photo(chat_id, image, caption):
+    telegram_request(
+        "sendPhoto",
+        data={"chat_id": chat_id, "caption": caption[:1024]},
+        files={"photo": (image["filename"], image["data"], image["mime"])},
+    )
 
 
 # ===== CORS =====
@@ -163,12 +229,15 @@ def send_message(chat_id, text):
 def add_cors_headers(response):
     if request.path == "/register":
         origin = request.headers.get("Origin")
+
         if origin == ALLOWED_ORIGIN:
             response.headers["Access-Control-Allow-Origin"] = origin
+
         response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type"
         response.headers["Access-Control-Max-Age"] = "86400"
         response.headers["Vary"] = "Origin"
+
     return response
 
 
@@ -193,38 +262,77 @@ def register():
     if is_rate_limited(client_ip()):
         return jsonify(ok=False, error="too_many_requests"), 429
 
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify(ok=False, error="invalid_json"), 400
-
-    if data.get("consent") is not True:
-        return jsonify(ok=False, error="consent_required"), 400
-
-    fields, errors = validate_registration(data)
-    if errors:
-        return jsonify(ok=False, errors=errors), 400
-
     if not TOKEN or not CHAT_ID:
         log.error("BOT_TOKEN or CHAT_ID is missing")
         return jsonify(ok=False, error="server_not_configured"), 500
 
+    form = request.form
+
+    if not is_consent_given(form.get("consent")):
+        return jsonify(ok=False, error="consent_required"), 400
+
+    fields, errors = validate_registration(form)
+
+    # الصورة الشخصية مطلوبة لكل الطلاب
+    personal_photo, photo_error = inspect_image(
+        request.files.get("personal_photo"), "الصورة الشخصية"
+    )
+    if photo_error:
+        errors["personal_photo"] = photo_error
+
+    # شهادة التاسع مطلوبة لطلاب الثانوية فقط
+    certificate = None
+    if fields.get("stage") == SECONDARY:
+        certificate, certificate_error = inspect_image(
+            request.files.get("certificate"), "صورة شهادة الصف التاسع"
+        )
+        if certificate_error:
+            errors["certificate"] = certificate_error
+
+    if errors:
+        return jsonify(ok=False, errors=errors), 400
+
     now = datetime.now(YEMEN_TZ).strftime("%Y-%m-%d %H:%M")
     lines = [f"{label}: {fields[key]}" for key, label in FIELD_LABELS]
-    message = "📚 تسجيل طالب جديد\n\n" + "\n".join(lines) + f"\n\n🕒 {now}"
+    summary = (
+        "📚 تسجيل طالب جديد\n\n"
+        + "\n".join(lines)
+        + f"\n\n🕒 {now}"
+        + "\n📌 الحالة: قيد المراجعة"
+    )
 
     try:
-        send_message(CHAT_ID, message)
+        # نرسل البيانات أولاً ثم الصور تحتها
+        send_message(CHAT_ID, summary)
+
+        send_photo(
+            CHAT_ID,
+            personal_photo,
+            f"🖼️ الصورة الشخصية\nالطالب: {fields['name']}",
+        )
+
+        if certificate:
+            send_photo(
+                CHAT_ID,
+                certificate,
+                f"📄 شهادة الصف التاسع\nالطالب: {fields['name']}",
+            )
+
     except TelegramError as error:
-        log.error("Failed to send registration: %s", error)
+        log.error("Telegram send failed: %s", error)
         return jsonify(ok=False, error="telegram_failed"), 502
 
-    log.info("Registration received")  # لا نسجل بيانات الطالب
+    # لا نسجل أسماء الطلاب ولا بياناتهم في السجلات
+    log.info("Registration received")
     return jsonify(ok=True)
 
+
+# ===== استقبال رسائل البوت =====
 
 @app.route("/telegram-webhook", methods=["POST"])
 def telegram_webhook():
     received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+
     if not WEBHOOK_SECRET or not hmac.compare_digest(received, WEBHOOK_SECRET):
         return "forbidden", 403
 
@@ -252,7 +360,7 @@ def telegram_webhook():
     return jsonify(ok=True)
 
 
-# ===== ضبط الـ Webhook =====
+# ===== ضبط Webhook عند التشغيل =====
 
 def configure_webhook():
     if not TOKEN or not PUBLIC_URL:
@@ -261,6 +369,7 @@ def configure_webhook():
 
     if not WEBHOOK_SECRET:
         log.warning("WEBHOOK_SECRET is empty: webhook will reject all updates")
+        return
 
     payload = {
         "url": PUBLIC_URL.rstrip("/") + "/telegram-webhook",
@@ -271,10 +380,12 @@ def configure_webhook():
     try:
         response = session.post(f"{API}/setWebhook", json=payload, timeout=20)
         result = response.json()
+
         if result.get("ok"):
             log.info("Telegram webhook configured")
         else:
             log.error("Webhook configuration failed: %s", result.get("description"))
+
     except (requests.RequestException, ValueError) as error:
         log.error("Webhook setup error: %s", error)
 
