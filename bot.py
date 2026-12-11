@@ -36,8 +36,7 @@ PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 # مفتاح ثابت لتجزئة الأسماء والأرقام. لا تغيّره بعد بدء التسجيل
 DEDUP_SECRET = os.environ.get("DEDUP_SECRET", "")
 
-# معرّفات المشرفين في تلجرام (أرقام المستخدمين) مفصولة بفاصلة
-# احصل على رقمك من @userinfobot
+# مسار قاعدة البيانات
 DB_PATH = os.environ.get("DB_PATH", "registrations.db")
 
 API = f"https://api.telegram.org/bot{TOKEN}"
@@ -49,6 +48,9 @@ TELEGRAM_TIMEOUT = 40
 
 RATE_LIMIT = 5
 RATE_WINDOW = 60
+
+STATUS_LIMIT = 10
+STATUS_WINDOW = 600
 
 PHONE_RE = re.compile(r"^7\d{8}$")
 DIGIT_RE = re.compile(r"\d")
@@ -83,6 +85,14 @@ STATUS_LABELS = {
     "legacy": "مسجل سابقاً",
 }
 
+# أسباب الرفض الجاهزة: المفتاح يُرسل في زر تلجرام، والنص يظهر للطالب
+REJECT_REASONS = {
+    "photo": "الصورة الشخصية غير واضحة، يرجى رفع صورة واضحة للوجه",
+    "cert": "صورة شهادة الصف التاسع غير واضحة، يرجى رفع صورة أوضح",
+    "seat": "رقم الجلوس غير ظاهر في صورة الشهادة",
+    "data": "البيانات المكتوبة لا تطابق المرفقات",
+}
+
 
 def parse_admin_ids(raw):
     ids = set()
@@ -97,6 +107,7 @@ ADMIN_IDS = parse_admin_ids(os.environ.get("ADMIN_IDS", ""))
 
 session = requests.Session()
 _hits = defaultdict(deque)
+_status_hits = defaultdict(deque)
 _hits_lock = threading.Lock()
 
 # قفل واحد يحمي فحص التكرار والتسجيل معاً
@@ -132,19 +143,18 @@ def init_db():
             )
         """)
 
-        # ترقية الجدول القديم بإضافة الأعمدة الجديدة إن لم تكن موجودة
         existing = {row["name"] for row in conn.execute("PRAGMA table_info(registrations)")}
         new_columns = {
             "status": "TEXT NOT NULL DEFAULT 'pending'",
             "message_id": "INTEGER",
             "reviewed_at": "TEXT",
             "reviewed_by": "TEXT",
+            "reject_reason": "TEXT",
         }
         for column, ddl in new_columns.items():
             if column not in existing:
                 conn.execute(f"ALTER TABLE registrations ADD COLUMN {column} {ddl}")
 
-        # السجلات القديمة لا تحتوي رسائل مراجعة، نصنفها كمسجلة سابقاً
         conn.execute(
             "UPDATE registrations SET status = 'legacy' "
             "WHERE message_id IS NULL AND status = 'pending' AND reviewed_at IS NULL"
@@ -172,24 +182,24 @@ def keyed_hash(*parts):
 
 
 def check_duplicates(name_key, phone):
+    """يرجع (حالة_السجل_المطابق_أو_None, التنبيهات, البصمات)."""
     name_hash = keyed_hash("name", name_key)
     phone_hash = keyed_hash("phone", phone)
     pair_hash = keyed_hash("pair", name_key, phone)
 
     with db() as conn:
-        exact = conn.execute(
-            "SELECT 1 FROM registrations WHERE pair_hash = ?", (pair_hash,)
-        ).fetchone() is not None
-
-        if exact:
-            return True, [], (pair_hash, name_hash, phone_hash)
+        row = conn.execute(
+            "SELECT status FROM registrations WHERE pair_hash = ?", (pair_hash,)
+        ).fetchone()
 
         same_name = conn.execute(
-            "SELECT COUNT(*) FROM registrations WHERE name_hash = ?", (name_hash,)
+            "SELECT COUNT(*) FROM registrations WHERE name_hash = ? AND status != 'rejected'",
+            (name_hash,),
         ).fetchone()[0]
 
         same_phone = conn.execute(
-            "SELECT COUNT(*) FROM registrations WHERE phone_hash = ?", (phone_hash,)
+            "SELECT COUNT(*) FROM registrations WHERE phone_hash = ? AND status != 'rejected'",
+            (phone_hash,),
         ).fetchone()[0]
 
     warnings = []
@@ -198,7 +208,16 @@ def check_duplicates(name_key, phone):
     if same_phone:
         warnings.append("ℹ️ هذا الرقم مسجل سابقاً لطالب آخر، وقد يكون لأخوين")
 
-    return False, warnings, (pair_hash, name_hash, phone_hash)
+    existing_status = row["status"] if row else None
+    return existing_status, warnings, (pair_hash, name_hash, phone_hash)
+
+
+def delete_rejected_by_pair(pair_hash):
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM registrations WHERE pair_hash = ? AND status = 'rejected'",
+            (pair_hash,),
+        )
 
 
 def reserve_registration(pair_hash, name_hash, phone_hash):
@@ -221,7 +240,6 @@ def set_message_id(reg_id, message_id):
 
 
 def release_registration(reg_id):
-    # نحذف السجل إذا فشل الإرسال حتى تنجح إعادة المحاولة
     try:
         with db() as conn:
             conn.execute("DELETE FROM registrations WHERE id = ?", (reg_id,))
@@ -229,14 +247,22 @@ def release_registration(reg_id):
         log.error("Failed to release registration: %s", error)
 
 
-def review_registration(reg_id, decision, reviewer):
+def get_status(reg_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT status FROM registrations WHERE id = ?", (reg_id,)
+        ).fetchone()
+    return row["status"] if row else None
+
+
+def review_registration(reg_id, decision, reviewer, reason=None):
     """يرجع (تم_التحديث, الحالة_الحالية)."""
     with db() as conn:
         cursor = conn.execute(
-            "UPDATE registrations SET status = ?, reviewed_at = ?, reviewed_by = ? "
+            "UPDATE registrations SET status = ?, reviewed_at = ?, reviewed_by = ?, reject_reason = ? "
             "WHERE id = ? AND status = 'pending'",
             (decision, datetime.now(YEMEN_TZ).isoformat(timespec="seconds"),
-             reviewer, reg_id),
+             reviewer, reason, reg_id),
         )
         if cursor.rowcount:
             return True, decision
@@ -246,6 +272,28 @@ def review_registration(reg_id, decision, reviewer):
         ).fetchone()
 
     return False, (row["status"] if row else None)
+
+
+def set_reject_reason(message_id, reason):
+    """يضيف سبب الرفض لتسجيل مرفوض بلا سبب، ويرجع True إذا تم."""
+    with db() as conn:
+        cursor = conn.execute(
+            "UPDATE registrations SET reject_reason = ? "
+            "WHERE message_id = ? AND status = 'rejected' "
+            "AND (reject_reason IS NULL OR reject_reason = '')",
+            (reason, message_id),
+        )
+        return cursor.rowcount > 0
+
+
+def find_status(name_key, phone):
+    pair_hash = keyed_hash("pair", name_key, phone)
+
+    with db() as conn:
+        return conn.execute(
+            "SELECT id, status, reject_reason FROM registrations WHERE pair_hash = ?",
+            (pair_hash,),
+        ).fetchone()
 
 
 def get_stats():
@@ -292,19 +340,19 @@ def client_ip():
     return request.remote_addr or "unknown"
 
 
-def is_rate_limited(ip):
+def is_rate_limited(ip, store, limit, window):
     now = time.monotonic()
 
     with _hits_lock:
-        if len(_hits) > 10000:
-            _hits.clear()
+        if len(store) > 10000:
+            store.clear()
 
-        q = _hits[ip]
+        q = store[ip]
 
-        while q and now - q[0] > RATE_WINDOW:
+        while q and now - q[0] > window:
             q.popleft()
 
-        if len(q) >= RATE_LIMIT:
+        if len(q) >= limit:
             return True
 
         q.append(now)
@@ -438,6 +486,17 @@ def edit_message(chat_id, message_id, text):
     )
 
 
+def edit_reply_markup(chat_id, message_id, markup):
+    telegram_request(
+        "editMessageReplyMarkup",
+        data={
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reply_markup": json.dumps(markup),
+        },
+    )
+
+
 def answer_callback(callback_id, text, alert=False):
     telegram_request(
         "answerCallbackQuery",
@@ -468,7 +527,7 @@ def send_backup_file(chat_id):
         )
 
 
-# ===== الأوامر والأزرار =====
+# ===== أزرار المراجعة =====
 
 def review_keyboard(reg_id):
     return {
@@ -479,42 +538,157 @@ def review_keyboard(reg_id):
     }
 
 
-def handle_callback(callback):
-    callback_id = callback["id"]
-    user = callback.get("from", {})
-    user_id = user.get("id")
-    reviewer = user.get("first_name") or str(user_id)
+def reason_keyboard(reg_id):
+    return {
+        "inline_keyboard": [
+            [{"text": "📷 الصورة الشخصية غير واضحة", "callback_data": f"rej:{reg_id}:photo"}],
+            [{"text": "📄 شهادة التاسع غير واضحة", "callback_data": f"rej:{reg_id}:cert"}],
+            [{"text": "🔢 رقم الجلوس غير ظاهر", "callback_data": f"rej:{reg_id}:seat"}],
+            [{"text": "✏️ البيانات غير مطابقة", "callback_data": f"rej:{reg_id}:data"}],
+            [{"text": "✍️ سبب آخر (اكتبه بالرد)", "callback_data": f"custom:{reg_id}"}],
+            [{"text": "↩️ رجوع", "callback_data": f"back:{reg_id}"}],
+        ]
+    }
 
-    if user_id not in ADMIN_IDS:
-        answer_callback(callback_id, "هذا الإجراء للمشرفين فقط", alert=True)
-        return
 
-    match = re.fullmatch(r"(approve|reject):(\d+)", callback.get("data", ""))
-    if not match:
-        answer_callback(callback_id, "إجراء غير معروف", alert=True)
-        return
+# ===== نص رسالة المراجعة =====
 
-    decision = "approved" if match.group(1) == "approve" else "rejected"
-    reg_id = int(match.group(2))
+def rebuild_review_text(original, status_label, reason=None, reviewer=None):
+    lines = original.split("\n")
+    existing_reviewer = None
 
-    updated, current = review_registration(reg_id, decision, reviewer)
+    for line in lines:
+        if line.startswith("👤 المراجع:"):
+            existing_reviewer = line.split(":", 1)[1].strip()
+
+    kept = [
+        line for line in lines
+        if not line.startswith(("📌 الحالة:", "📝 سبب الرفض:", "👤 المراجع:"))
+    ]
+
+    while kept and not kept[-1].strip():
+        kept.pop()
+
+    kept.append(f"📌 الحالة: {status_label}")
+
+    if reason:
+        kept.append(f"📝 سبب الرفض: {reason}")
+
+    final_reviewer = reviewer or existing_reviewer
+    if final_reviewer:
+        kept.append(f"👤 المراجع: {final_reviewer}")
+
+    return "\n".join(kept)
+
+
+# ===== معالجة القرارات =====
+
+def apply_decision(callback_id, message, reviewer, reg_id, decision, reason, answer_text):
+    updated, current = review_registration(reg_id, decision, reviewer, reason)
 
     if not updated:
         label = STATUS_LABELS.get(current, "غير معروف")
         answer_callback(callback_id, f"تمت مراجعة هذا التسجيل مسبقاً: {label}", alert=True)
         return
 
-    message = callback.get("message", {})
-    original = message.get("text", "")
-    new_text = original.replace(PENDING_LINE, f"📌 الحالة: {STATUS_LABELS[decision]}")
-    new_text += f"\n👤 المراجع: {reviewer}"
-
     try:
+        new_text = rebuild_review_text(
+            message.get("text", ""),
+            STATUS_LABELS[decision],
+            reason=reason,
+            reviewer=reviewer,
+        )
         edit_message(message["chat"]["id"], message["message_id"], new_text)
     except (TelegramError, KeyError) as error:
         log.error("Could not edit review message: %s", error)
 
-    answer_callback(callback_id, f"تم تسجيل الحالة: {STATUS_LABELS[decision]}")
+    answer_callback(callback_id, answer_text)
+
+
+def handle_callback(callback):
+    callback_id = callback["id"]
+    user = callback.get("from", {})
+    user_id = user.get("id")
+    reviewer = user.get("first_name") or str(user_id)
+    message = callback.get("message", {})
+    data = callback.get("data", "")
+
+    if user_id not in ADMIN_IDS:
+        answer_callback(callback_id, "هذا الإجراء للمشرفين فقط", alert=True)
+        return
+
+    chat_id = message.get("chat", {}).get("id")
+    message_id = message.get("message_id")
+
+    approve = re.fullmatch(r"approve:(\d+)", data)
+    reject = re.fullmatch(r"reject:(\d+)", data)
+    back = re.fullmatch(r"back:(\d+)", data)
+    reason_code = re.fullmatch(r"rej:(\d+):(\w+)", data)
+    custom = re.fullmatch(r"custom:(\d+)", data)
+
+    if approve:
+        apply_decision(
+            callback_id, message, reviewer, int(approve.group(1)),
+            "approved", None, "تم قبول التسجيل ✅",
+        )
+        return
+
+    if reject or back:
+        reg_id = int((reject or back).group(1))
+
+        if get_status(reg_id) != "pending":
+            answer_callback(callback_id, "تمت مراجعة هذا التسجيل مسبقاً", alert=True)
+            return
+
+        markup = reason_keyboard(reg_id) if reject else review_keyboard(reg_id)
+        edit_reply_markup(chat_id, message_id, markup)
+        answer_callback(callback_id, "اختر سبب الرفض")
+        return
+
+    if reason_code and reason_code.group(2) in REJECT_REASONS:
+        apply_decision(
+            callback_id, message, reviewer, int(reason_code.group(1)),
+            "rejected", REJECT_REASONS[reason_code.group(2)], "تم رفض التسجيل مع السبب",
+        )
+        return
+
+    if custom:
+        apply_decision(
+            callback_id, message, reviewer, int(custom.group(1)),
+            "rejected", None,
+            "اكتب سبب الرفض بالرد على رسالة التسجيل",
+        )
+        return
+
+    answer_callback(callback_id, "إجراء غير معروف", alert=True)
+
+
+def handle_reason_reply(message):
+    """يحفظ سبب الرفض المكتوب بالرد على رسالة تسجيل مرفوضة."""
+    reply = message.get("reply_to_message")
+    reason = (message.get("text") or "").strip()[:300]
+
+    if not reply or not reason:
+        return False
+
+    reply_message_id = reply.get("message_id")
+    chat_id = reply.get("chat", {}).get("id")
+
+    if not set_reject_reason(reply_message_id, reason):
+        return False
+
+    new_text = rebuild_review_text(
+        reply.get("text", ""),
+        STATUS_LABELS["rejected"],
+        reason=reason,
+    )
+
+    try:
+        edit_message(chat_id, reply_message_id, new_text)
+    except TelegramError as error:
+        log.error("Could not save rejection reason: %s", error)
+
+    return True
 
 
 def handle_admin_command(chat_id, command):
@@ -542,7 +716,8 @@ def handle_admin_command(chat_id, command):
             "أوامر المشرفين:\n"
             "/stats: عرض الإحصائيات\n"
             "/backup: إرسال نسخة من قاعدة البيانات\n\n"
-            "كل تسجيل جديد يصل مع زري القبول والرفض."
+            "كل تسجيل جديد يصل مع زري القبول والرفض.\n"
+            "عند الرفض تختار سبباً جاهزاً، أو تكتب سبباً بالرد على الرسالة."
         )
         return True
 
@@ -553,7 +728,7 @@ def handle_admin_command(chat_id, command):
 
 @app.after_request
 def add_cors_headers(response):
-    if request.path == "/register":
+    if request.path in ("/register", "/status"):
         origin = request.headers.get("Origin")
 
         if origin == ALLOWED_ORIGIN:
@@ -585,7 +760,7 @@ def register():
     if request.method == "OPTIONS":
         return "", 204
 
-    if is_rate_limited(client_ip()):
+    if is_rate_limited(client_ip(), _hits, RATE_LIMIT, RATE_WINDOW):
         return jsonify(ok=False, error="too_many_requests"), 429
 
     if not TOKEN or not CHAT_ID:
@@ -619,9 +794,9 @@ def register():
     name_key = normalize_name(fields["name"])
 
     with _registration_lock:
-        exact, warnings, hashes = check_duplicates(name_key, fields["phone"])
+        existing_status, warnings, hashes = check_duplicates(name_key, fields["phone"])
 
-        if exact:
+        if existing_status and existing_status != "rejected":
             return jsonify(
                 ok=False,
                 error="duplicate",
@@ -631,10 +806,13 @@ def register():
                 },
             ), 409
 
+        # الطالب المرفوض يعيد التسجيل بعد تصحيح المرفقات، فنحذف سجله القديم
+        if existing_status == "rejected":
+            delete_rejected_by_pair(hashes[0])
+
         reg_id = reserve_registration(*hashes)
 
         try:
-            # الصور أولاً، ثم رسالة البيانات بأزرار المراجعة تحتها
             send_photo(
                 CHAT_ID,
                 personal_photo,
@@ -673,6 +851,37 @@ def register():
     return jsonify(ok=True)
 
 
+@app.route("/status", methods=["POST", "OPTIONS"])
+def status_lookup():
+    if request.method == "OPTIONS":
+        return "", 204
+
+    if is_rate_limited(client_ip(), _status_hits, STATUS_LIMIT, STATUS_WINDOW):
+        return jsonify(ok=False, error="too_many_requests"), 429
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error="invalid_json"), 400
+
+    name = clean_text(data.get("name"))
+    phone = normalize_phone(data.get("phone"))
+
+    if len(name.split()) < 3 or not PHONE_RE.fullmatch(phone):
+        return jsonify(ok=False, error="invalid_input"), 400
+
+    row = find_status(normalize_name(name), phone)
+
+    if not row:
+        return jsonify(ok=True, found=False)
+
+    response = {"ok": True, "found": True, "status": row["status"], "reg_id": row["id"]}
+
+    if row["status"] == "rejected" and row["reject_reason"]:
+        response["reason"] = row["reject_reason"]
+
+    return jsonify(response)
+
+
 # ===== استقبال تحديثات تلجرام =====
 
 @app.route("/telegram-webhook", methods=["POST"])
@@ -684,11 +893,10 @@ def telegram_webhook():
 
     update = request.get_json(silent=True) or {}
 
-    # ضغط زر القبول أو الرفض
     if "callback_query" in update:
         try:
             handle_callback(update["callback_query"])
-        except (TelegramError, sqlite3.Error) as error:
+        except (TelegramError, sqlite3.Error, KeyError) as error:
             log.error("Callback handling failed: %s", error)
         return jsonify(ok=True)
 
@@ -702,11 +910,15 @@ def telegram_webhook():
     text = (message.get("text") or "").strip()
 
     try:
-        # الأوامر الإدارية للمشرفين فقط
-        if text.startswith("/") and user_id in ADMIN_IDS:
-            command = text.split()[0].split("@")[0].lower()
-            if handle_admin_command(chat_id, command):
-                return jsonify(ok=True)
+        if user_id in ADMIN_IDS:
+            if message.get("reply_to_message") and text and not text.startswith("/"):
+                if handle_reason_reply(message):
+                    return jsonify(ok=True)
+
+            if text.startswith("/"):
+                command = text.split()[0].split("@")[0].lower()
+                if handle_admin_command(chat_id, command):
+                    return jsonify(ok=True)
 
         if chat.get("type") == "private":
             if text == "/start":
