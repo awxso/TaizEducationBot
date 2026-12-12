@@ -3,16 +3,17 @@ import re
 import hmac
 import hashlib
 import json
-import sqlite3
 import logging
 import threading
 import time
 import unicodedata
 from collections import defaultdict, deque
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 
 import requests
+import psycopg2
+import psycopg2.extras
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
@@ -33,13 +34,14 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "https://awxso.github.io")
 PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 
+# رابط قاعدة البيانات الدائمة (PostgreSQL)، مثل ما تعطيك Neon
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+
 # مفتاح ثابت لتجزئة الأسماء والأرقام. لا تغيّره بعد بدء التسجيل
 DEDUP_SECRET = os.environ.get("DEDUP_SECRET", "")
 
-# مسار قاعدة البيانات
-DB_PATH = os.environ.get("DB_PATH", "registrations.db")
-
 API = f"https://api.telegram.org/bot{TOKEN}"
+YEMEN_TZ_NAME = "Asia/Aden"
 YEMEN_TZ = timezone(timedelta(hours=3))
 
 MAX_FIELD_LEN = 200
@@ -82,7 +84,6 @@ STATUS_LABELS = {
     "pending": "قيد المراجعة",
     "approved": "مقبول ✅",
     "rejected": "مرفوض ❌",
-    "legacy": "مسجل سابقاً",
 }
 
 # أسباب الرفض الجاهزة: المفتاح يُرسل في زر تلجرام، والنص يظهر للطالب
@@ -110,7 +111,7 @@ _hits = defaultdict(deque)
 _status_hits = defaultdict(deque)
 _hits_lock = threading.Lock()
 
-# قفل واحد يحمي فحص التكرار والتسجيل معاً
+# قفل يحمي فحص التكرار والتسجيل معاً
 _registration_lock = threading.Lock()
 
 
@@ -118,53 +119,170 @@ class TelegramError(Exception):
     pass
 
 
-# ===== قاعدة البيانات =====
+# ===== قاعدة البيانات (PostgreSQL) =====
 
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.row_factory = sqlite3.Row
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is missing")
+
+    conn = psycopg2.connect(DATABASE_URL, connect_timeout=10)
     try:
         with conn:
-            yield conn
+            with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+                yield cur
     finally:
         conn.close()
 
 
 def init_db():
-    with db() as conn:
-        conn.execute("""
+    with db() as cur:
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS registrations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 pair_hash TEXT NOT NULL UNIQUE,
                 name_hash TEXT NOT NULL,
                 phone_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                status TEXT NOT NULL DEFAULT 'pending',
+                message_id BIGINT,
+                reviewed_at TIMESTAMPTZ,
+                reviewed_by TEXT,
+                reject_reason TEXT
             )
         """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_name ON registrations(name_hash)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_phone ON registrations(phone_hash)")
 
-        existing = {row["name"] for row in conn.execute("PRAGMA table_info(registrations)")}
-        new_columns = {
-            "status": "TEXT NOT NULL DEFAULT 'pending'",
-            "message_id": "INTEGER",
-            "reviewed_at": "TEXT",
-            "reviewed_by": "TEXT",
-            "reject_reason": "TEXT",
-        }
-        for column, ddl in new_columns.items():
-            if column not in existing:
-                conn.execute(f"ALTER TABLE registrations ADD COLUMN {column} {ddl}")
 
-        conn.execute(
-            "UPDATE registrations SET status = 'legacy' "
-            "WHERE message_id IS NULL AND status = 'pending' AND reviewed_at IS NULL"
+def check_duplicates(name_key, phone):
+    name_hash = keyed_hash("name", name_key)
+    phone_hash = keyed_hash("phone", phone)
+    pair_hash = keyed_hash("pair", name_key, phone)
+
+    with db() as cur:
+        cur.execute("SELECT status FROM registrations WHERE pair_hash = %s", (pair_hash,))
+        row = cur.fetchone()
+
+        cur.execute(
+            "SELECT COUNT(*) AS c FROM registrations WHERE name_hash = %s AND status <> 'rejected'",
+            (name_hash,),
+        )
+        same_name = cur.fetchone()["c"]
+
+        cur.execute(
+            "SELECT COUNT(*) AS c FROM registrations WHERE phone_hash = %s AND status <> 'rejected'",
+            (phone_hash,),
+        )
+        same_phone = cur.fetchone()["c"]
+
+    warnings = []
+    if same_name:
+        warnings.append("⚠️ يوجد تسجيل سابق بنفس الاسم برقم تواصل مختلف، يرجى المراجعة")
+    if same_phone:
+        warnings.append("ℹ️ هذا الرقم مسجل سابقاً لطالب آخر، وقد يكون لأخوين")
+
+    existing_status = row["status"] if row else None
+    return existing_status, warnings, (pair_hash, name_hash, phone_hash)
+
+
+def delete_rejected_by_pair(pair_hash):
+    with db() as cur:
+        cur.execute(
+            "DELETE FROM registrations WHERE pair_hash = %s AND status = 'rejected'",
+            (pair_hash,),
         )
 
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_name ON registrations(name_hash)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_phone ON registrations(phone_hash)")
+
+def reserve_registration(pair_hash, name_hash, phone_hash):
+    with db() as cur:
+        cur.execute(
+            "INSERT INTO registrations (pair_hash, name_hash, phone_hash, status) "
+            "VALUES (%s, %s, %s, 'pending') RETURNING id",
+            (pair_hash, name_hash, phone_hash),
+        )
+        return cur.fetchone()["id"]
 
 
-# ===== تطبيع الاسم وتجزئته =====
+def set_message_id(reg_id, message_id):
+    with db() as cur:
+        cur.execute(
+            "UPDATE registrations SET message_id = %s WHERE id = %s",
+            (message_id, reg_id),
+        )
+
+
+def release_registration(reg_id):
+    # نحذف السجل إذا فشل الإرسال حتى تنجح إعادة المحاولة
+    try:
+        with db() as cur:
+            cur.execute("DELETE FROM registrations WHERE id = %s", (reg_id,))
+    except psycopg2.Error as error:
+        log.error("Failed to release registration: %s", error)
+
+
+def get_row(reg_id):
+    with db() as cur:
+        cur.execute(
+            "SELECT id, status, message_id, reject_reason FROM registrations WHERE id = %s",
+            (reg_id,),
+        )
+        return cur.fetchone()
+
+
+def review_registration(reg_id, decision, reviewer, reason=None):
+    """يرجع True إذا تم التحديث، وFalse إذا لم يكن السجل قيد المراجعة."""
+    with db() as cur:
+        cur.execute(
+            "UPDATE registrations SET status = %s, reviewed_at = now(), "
+            "reviewed_by = %s, reject_reason = %s "
+            "WHERE id = %s AND status = 'pending' RETURNING id",
+            (decision, reviewer, reason, reg_id),
+        )
+        return cur.fetchone() is not None
+
+
+def set_reject_reason(message_id, reason):
+    with db() as cur:
+        cur.execute(
+            "UPDATE registrations SET reject_reason = %s "
+            "WHERE message_id = %s AND status = 'rejected' "
+            "AND (reject_reason IS NULL OR reject_reason = '') RETURNING id",
+            (reason, message_id),
+        )
+        return cur.fetchone() is not None
+
+
+def find_status(name_key, phone):
+    pair_hash = keyed_hash("pair", name_key, phone)
+
+    with db() as cur:
+        cur.execute(
+            "SELECT id, status, reject_reason FROM registrations WHERE pair_hash = %s",
+            (pair_hash,),
+        )
+        return cur.fetchone()
+
+
+def get_stats():
+    with db() as cur:
+        cur.execute("SELECT COUNT(*) AS c FROM registrations")
+        total = cur.fetchone()["c"]
+
+        cur.execute(
+            "SELECT COUNT(*) AS c FROM registrations "
+            f"WHERE (created_at AT TIME ZONE '{YEMEN_TZ_NAME}')::date "
+            f"= (now() AT TIME ZONE '{YEMEN_TZ_NAME}')::date"
+        )
+        today = cur.fetchone()["c"]
+
+        cur.execute("SELECT status, COUNT(*) AS c FROM registrations GROUP BY status")
+        counts = {row["status"]: row["c"] for row in cur.fetchall()}
+
+    return total, today, counts
+
+
+# ===== التجزئة والتطبيع =====
 
 def normalize_name(name):
     text = unicodedata.normalize("NFKC", name)
@@ -179,156 +297,6 @@ def keyed_hash(*parts):
     key = (DEDUP_SECRET or TOKEN or "dev").encode()
     message = "|".join(parts).encode()
     return hmac.new(key, message, hashlib.sha256).hexdigest()
-
-
-def check_duplicates(name_key, phone):
-    """يرجع (حالة_السجل_المطابق_أو_None, التنبيهات, البصمات)."""
-    name_hash = keyed_hash("name", name_key)
-    phone_hash = keyed_hash("phone", phone)
-    pair_hash = keyed_hash("pair", name_key, phone)
-
-    with db() as conn:
-        row = conn.execute(
-            "SELECT status FROM registrations WHERE pair_hash = ?", (pair_hash,)
-        ).fetchone()
-
-        same_name = conn.execute(
-            "SELECT COUNT(*) FROM registrations WHERE name_hash = ? AND status != 'rejected'",
-            (name_hash,),
-        ).fetchone()[0]
-
-        same_phone = conn.execute(
-            "SELECT COUNT(*) FROM registrations WHERE phone_hash = ? AND status != 'rejected'",
-            (phone_hash,),
-        ).fetchone()[0]
-
-    warnings = []
-    if same_name:
-        warnings.append("⚠️ يوجد تسجيل سابق بنفس الاسم برقم تواصل مختلف، يرجى المراجعة")
-    if same_phone:
-        warnings.append("ℹ️ هذا الرقم مسجل سابقاً لطالب آخر، وقد يكون لأخوين")
-
-    existing_status = row["status"] if row else None
-    return existing_status, warnings, (pair_hash, name_hash, phone_hash)
-
-
-def delete_rejected_by_pair(pair_hash):
-    with db() as conn:
-        conn.execute(
-            "DELETE FROM registrations WHERE pair_hash = ? AND status = 'rejected'",
-            (pair_hash,),
-        )
-
-
-def reserve_registration(pair_hash, name_hash, phone_hash):
-    with db() as conn:
-        cursor = conn.execute(
-            "INSERT INTO registrations (pair_hash, name_hash, phone_hash, created_at, status) "
-            "VALUES (?, ?, ?, ?, 'pending')",
-            (pair_hash, name_hash, phone_hash,
-             datetime.now(YEMEN_TZ).isoformat(timespec="seconds")),
-        )
-        return cursor.lastrowid
-
-
-def set_message_id(reg_id, message_id):
-    with db() as conn:
-        conn.execute(
-            "UPDATE registrations SET message_id = ? WHERE id = ?",
-            (message_id, reg_id),
-        )
-
-
-def release_registration(reg_id):
-    try:
-        with db() as conn:
-            conn.execute("DELETE FROM registrations WHERE id = ?", (reg_id,))
-    except sqlite3.Error as error:
-        log.error("Failed to release registration: %s", error)
-
-
-def get_status(reg_id):
-    with db() as conn:
-        row = conn.execute(
-            "SELECT status FROM registrations WHERE id = ?", (reg_id,)
-        ).fetchone()
-    return row["status"] if row else None
-
-
-def review_registration(reg_id, decision, reviewer, reason=None):
-    """يرجع (تم_التحديث, الحالة_الحالية)."""
-    with db() as conn:
-        cursor = conn.execute(
-            "UPDATE registrations SET status = ?, reviewed_at = ?, reviewed_by = ?, reject_reason = ? "
-            "WHERE id = ? AND status = 'pending'",
-            (decision, datetime.now(YEMEN_TZ).isoformat(timespec="seconds"),
-             reviewer, reason, reg_id),
-        )
-        if cursor.rowcount:
-            return True, decision
-
-        row = conn.execute(
-            "SELECT status FROM registrations WHERE id = ?", (reg_id,)
-        ).fetchone()
-
-    return False, (row["status"] if row else None)
-
-
-def set_reject_reason(message_id, reason):
-    """يضيف سبب الرفض لتسجيل مرفوض بلا سبب، ويرجع True إذا تم."""
-    with db() as conn:
-        cursor = conn.execute(
-            "UPDATE registrations SET reject_reason = ? "
-            "WHERE message_id = ? AND status = 'rejected' "
-            "AND (reject_reason IS NULL OR reject_reason = '')",
-            (reason, message_id),
-        )
-        return cursor.rowcount > 0
-
-
-def find_status(name_key, phone):
-    pair_hash = keyed_hash("pair", name_key, phone)
-
-    with db() as conn:
-        return conn.execute(
-            "SELECT id, status, reject_reason FROM registrations WHERE pair_hash = ?",
-            (pair_hash,),
-        ).fetchone()
-
-
-def get_stats():
-    today = datetime.now(YEMEN_TZ).strftime("%Y-%m-%d") + "%"
-
-    with db() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM registrations").fetchone()[0]
-        today_count = conn.execute(
-            "SELECT COUNT(*) FROM registrations WHERE created_at LIKE ?", (today,)
-        ).fetchone()[0]
-        counts = {
-            row["status"]: row["c"]
-            for row in conn.execute(
-                "SELECT status, COUNT(*) AS c FROM registrations GROUP BY status"
-            )
-        }
-
-    return total, today_count, counts
-
-
-def make_backup_copy():
-    backup_path = "/tmp/registrations-backup.db"
-
-    if os.path.exists(backup_path):
-        os.remove(backup_path)
-
-    source = sqlite3.connect(DB_PATH)
-    target = sqlite3.connect(backup_path)
-    try:
-        source.backup(target)
-    finally:
-        target.close()
-        source.close()
-
-    return backup_path
 
 
 # ===== الحماية من الإساءة =====
@@ -376,6 +344,9 @@ def normalize_phone(value):
         digits = digits[1:]
 
     return digits
+
+
+GRADE_SET_ALL = {grade for grades in GRADES.values() for grade in grades}
 
 
 def validate_registration(data):
@@ -516,17 +487,6 @@ def send_photo(chat_id, image, caption):
     )
 
 
-def send_backup_file(chat_id):
-    path = make_backup_copy()
-
-    with open(path, "rb") as file:
-        telegram_request(
-            "sendDocument",
-            data={"chat_id": chat_id, "caption": "نسخة احتياطية من قاعدة التسجيلات"},
-            files={"document": ("registrations-backup.db", file, "application/octet-stream")},
-        )
-
-
 # ===== أزرار المراجعة =====
 
 def review_keyboard(reg_id):
@@ -550,8 +510,6 @@ def reason_keyboard(reg_id):
         ]
     }
 
-
-# ===== نص رسالة المراجعة =====
 
 def rebuild_review_text(original, status_label, reason=None, reviewer=None):
     lines = original.split("\n")
@@ -584,11 +542,8 @@ def rebuild_review_text(original, status_label, reason=None, reviewer=None):
 # ===== معالجة القرارات =====
 
 def apply_decision(callback_id, message, reviewer, reg_id, decision, reason, answer_text):
-    updated, current = review_registration(reg_id, decision, reviewer, reason)
-
-    if not updated:
-        label = STATUS_LABELS.get(current, "غير معروف")
-        answer_callback(callback_id, f"تمت مراجعة هذا التسجيل مسبقاً: {label}", alert=True)
+    if not review_registration(reg_id, decision, reviewer, reason):
+        answer_callback(callback_id, "تمت مراجعة هذا التسجيل مسبقاً", alert=True)
         return
 
     try:
@@ -627,40 +582,71 @@ def handle_callback(callback):
     custom = re.fullmatch(r"custom:(\d+)", data)
 
     if approve:
+        reg_id = int(approve.group(1))
+    elif reject:
+        reg_id = int(reject.group(1))
+    elif back:
+        reg_id = int(back.group(1))
+    elif reason_code:
+        reg_id = int(reason_code.group(1))
+    elif custom:
+        reg_id = int(custom.group(1))
+    else:
+        answer_callback(callback_id, "إجراء غير معروف", alert=True)
+        return
+
+    row = get_row(reg_id)
+
+    if row is None:
+        answer_callback(
+            callback_id,
+            "هذا التسجيل غير موجود في قاعدة البيانات، يرجى مراجعته يدوياً",
+            alert=True,
+        )
+        return
+
+    # نتأكد أن الزر يخص الرسالة نفسها التي سُجّل بها هذا الطلب
+    if row["message_id"] is not None and row["message_id"] != message_id:
+        answer_callback(callback_id, "هذا الزر لا يخص هذا التسجيل", alert=True)
+        return
+
+    if row["status"] != "pending":
+        label = STATUS_LABELS.get(row["status"], row["status"])
+        answer_callback(callback_id, f"تمت مراجعة هذا التسجيل مسبقاً: {label}", alert=True)
+        return
+
+    if approve:
         apply_decision(
-            callback_id, message, reviewer, int(approve.group(1)),
+            callback_id, message, reviewer, reg_id,
             "approved", None, "تم قبول التسجيل ✅",
         )
-        return
 
-    if reject or back:
-        reg_id = int((reject or back).group(1))
+    elif reject:
+        edit_reply_markup(chat_id, message_id, reason_keyboard(reg_id))
+        answer_callback(callback_id, "اختر سبب الرفض")
 
-        if get_status(reg_id) != "pending":
-            answer_callback(callback_id, "تمت مراجعة هذا التسجيل مسبقاً", alert=True)
+    elif back:
+        edit_reply_markup(chat_id, message_id, review_keyboard(reg_id))
+        answer_callback(callback_id, "تم الرجوع")
+
+    elif reason_code:
+        code = reason_code.group(2)
+
+        if code not in REJECT_REASONS:
+            answer_callback(callback_id, "سبب غير معروف", alert=True)
             return
 
-        markup = reason_keyboard(reg_id) if reject else review_keyboard(reg_id)
-        edit_reply_markup(chat_id, message_id, markup)
-        answer_callback(callback_id, "اختر سبب الرفض")
-        return
-
-    if reason_code and reason_code.group(2) in REJECT_REASONS:
         apply_decision(
-            callback_id, message, reviewer, int(reason_code.group(1)),
-            "rejected", REJECT_REASONS[reason_code.group(2)], "تم رفض التسجيل مع السبب",
+            callback_id, message, reviewer, reg_id,
+            "rejected", REJECT_REASONS[code], "تم رفض التسجيل مع السبب",
         )
-        return
 
-    if custom:
+    elif custom:
         apply_decision(
-            callback_id, message, reviewer, int(custom.group(1)),
+            callback_id, message, reviewer, reg_id,
             "rejected", None,
-            "اكتب سبب الرفض بالرد على رسالة التسجيل",
+            "تم الرفض. اكتب السبب بالرد على رسالة التسجيل",
         )
-        return
-
-    answer_callback(callback_id, "إجراء غير معروف", alert=True)
 
 
 def handle_reason_reply(message):
@@ -700,22 +686,16 @@ def handle_admin_command(chat_id, command):
             f"اليوم: {today}\n\n"
             f"قيد المراجعة: {counts.get('pending', 0)}\n"
             f"مقبول: {counts.get('approved', 0)}\n"
-            f"مرفوض: {counts.get('rejected', 0)}\n"
-            f"مسجل سابقاً: {counts.get('legacy', 0)}"
+            f"مرفوض: {counts.get('rejected', 0)}"
         )
         send_message(chat_id, text)
-        return True
-
-    if command == "/backup":
-        send_backup_file(chat_id)
         return True
 
     if command in ("/help", "/start"):
         send_message(
             chat_id,
             "أوامر المشرفين:\n"
-            "/stats: عرض الإحصائيات\n"
-            "/backup: إرسال نسخة من قاعدة البيانات\n\n"
+            "/stats: عرض الإحصائيات\n\n"
             "كل تسجيل جديد يصل مع زري القبول والرفض.\n"
             "عند الرفض تختار سبباً جاهزاً، أو تكتب سبباً بالرد على الرسالة."
         )
@@ -747,6 +727,12 @@ def payload_too_large(_error):
     return jsonify(ok=False, error="payload_too_large"), 413
 
 
+@app.errorhandler(psycopg2.Error)
+def database_error(error):
+    log.error("Database error: %s", error)
+    return jsonify(ok=False, error="database_error"), 500
+
+
 # ===== المسارات =====
 
 @app.route("/")
@@ -763,8 +749,8 @@ def register():
     if is_rate_limited(client_ip(), _hits, RATE_LIMIT, RATE_WINDOW):
         return jsonify(ok=False, error="too_many_requests"), 429
 
-    if not TOKEN or not CHAT_ID:
-        log.error("BOT_TOKEN or CHAT_ID is missing")
+    if not TOKEN or not CHAT_ID or not DATABASE_URL:
+        log.error("BOT_TOKEN, CHAT_ID or DATABASE_URL is missing")
         return jsonify(ok=False, error="server_not_configured"), 500
 
     form = request.form
@@ -826,7 +812,7 @@ def register():
                     f"📄 شهادة الصف التاسع\nالطالب: {fields['name']}",
                 )
 
-            now = datetime.now(YEMEN_TZ).strftime("%Y-%m-%d %H:%M")
+            now = datetime_now_yemen()
             lines = [f"{label}: {fields[key]}" for key, label in FIELD_LABELS]
 
             summary = (
@@ -849,6 +835,11 @@ def register():
 
     log.info("Registration #%s received", reg_id)
     return jsonify(ok=True)
+
+
+def datetime_now_yemen():
+    from datetime import datetime
+    return datetime.now(YEMEN_TZ).strftime("%Y-%m-%d %H:%M")
 
 
 @app.route("/status", methods=["POST", "OPTIONS"])
@@ -896,7 +887,7 @@ def telegram_webhook():
     if "callback_query" in update:
         try:
             handle_callback(update["callback_query"])
-        except (TelegramError, sqlite3.Error, KeyError) as error:
+        except (TelegramError, psycopg2.Error, KeyError) as error:
             log.error("Callback handling failed: %s", error)
         return jsonify(ok=True)
 
@@ -931,7 +922,7 @@ def telegram_webhook():
 
             send_message(chat_id, reply)
 
-    except (TelegramError, sqlite3.Error) as error:
+    except (TelegramError, psycopg2.Error) as error:
         log.error("Message handling failed: %s", error)
 
     return jsonify(ok=True)
@@ -967,13 +958,21 @@ def configure_webhook():
         log.error("Webhook setup error: %s", error)
 
 
+if not DATABASE_URL:
+    log.error("DATABASE_URL is empty: registrations and statuses will not work")
+else:
+    try:
+        init_db()
+        log.info("Database ready")
+    except psycopg2.Error as error:
+        log.error("Database initialization failed: %s", error)
+
 if not DEDUP_SECRET:
     log.warning("DEDUP_SECRET is empty: duplicate hashes depend on BOT_TOKEN")
 
 if not ADMIN_IDS:
     log.warning("ADMIN_IDS is empty: review buttons and admin commands are disabled")
 
-init_db()
 configure_webhook()
 
 
