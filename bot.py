@@ -9,7 +9,7 @@ import time
 import unicodedata
 from collections import defaultdict, deque
 from contextlib import contextmanager
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 import psycopg2
@@ -34,7 +34,7 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "https://awxso.github.io")
 PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 
-# رابط قاعدة البيانات الدائمة (PostgreSQL)، مثل ما تعطيك Neon
+# رابط قاعدة البيانات الدائمة (PostgreSQL)
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
 # مفتاح ثابت لتجزئة الأسماء والأرقام. لا تغيّره بعد بدء التسجيل
@@ -89,6 +89,7 @@ STATUS_LABELS = {
 # أسباب الرفض الجاهزة: المفتاح يُرسل في زر تلجرام، والنص يظهر للطالب
 REJECT_REASONS = {
     "photo": "الصورة الشخصية غير واضحة، يرجى رفع صورة واضحة للوجه",
+    "ai": "الصورة الشخصية معدلة بالذكاء الاصطناعي أو بفلتر، يرجى رفع صورة حقيقية وواضحة",
     "cert": "صورة شهادة الصف التاسع غير واضحة، يرجى رفع صورة أوضح",
     "seat": "رقم الجلوس غير ظاهر في صورة الشهادة",
     "data": "البيانات المكتوبة لا تطابق المرفقات",
@@ -346,9 +347,6 @@ def normalize_phone(value):
     return digits
 
 
-GRADE_SET_ALL = {grade for grades in GRADES.values() for grade in grades}
-
-
 def validate_registration(data):
     cleaned, errors = {}, {}
 
@@ -502,6 +500,7 @@ def reason_keyboard(reg_id):
     return {
         "inline_keyboard": [
             [{"text": "📷 الصورة الشخصية غير واضحة", "callback_data": f"rej:{reg_id}:photo"}],
+            [{"text": "🪄 الصورة معدلة بفلتر أو ذكاء اصطناعي", "callback_data": f"rej:{reg_id}:ai"}],
             [{"text": "📄 شهادة التاسع غير واضحة", "callback_data": f"rej:{reg_id}:cert"}],
             [{"text": "🔢 رقم الجلوس غير ظاهر", "callback_data": f"rej:{reg_id}:seat"}],
             [{"text": "✏️ البيانات غير مطابقة", "callback_data": f"rej:{reg_id}:data"}],
@@ -758,6 +757,13 @@ def register():
     if not is_consent_given(form.get("consent")):
         return jsonify(ok=False, error="consent_required"), 400
 
+    # إقرار الصورة الشخصية: إلزامي، ويُرجع الخطأ للحقل المعني في الاستمارة
+    if not is_consent_given(form.get("photo_declaration")):
+        return jsonify(
+            ok=False,
+            errors={"photoDeclaration": "يجب التأكيد أن الصورة حقيقية وغير معدلة"},
+        ), 400
+
     fields, errors = validate_registration(form)
 
     personal_photo, photo_error = inspect_image(
@@ -838,7 +844,6 @@ def register():
 
 
 def datetime_now_yemen():
-    from datetime import datetime
     return datetime.now(YEMEN_TZ).strftime("%Y-%m-%d %H:%M")
 
 
