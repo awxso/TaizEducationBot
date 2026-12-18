@@ -86,9 +86,10 @@ STATUS_LABELS = {
     "rejected": "مرفوض ❌",
 }
 
-# أسباب الرفض الجاهزة: المفتاح يُرسل في زر تلجرام، والنص يظهر للطالب
+# أسباب الرفض الجاهزة: المفتاح يُكتب في الأمر أو يُرسل في زر تلجرام، والنص يظهر للطالب
 REJECT_REASONS = {
     "photo": "الصورة الشخصية غير واضحة، يرجى رفع صورة واضحة للوجه",
+    "notperson": "الصورة المرفوعة ليست لوجه إنسان، يرجى رفع صورة شخصية حقيقية للطالب",
     "ai": "الصورة الشخصية معدلة بالذكاء الاصطناعي أو بفلتر، يرجى رفع صورة حقيقية وواضحة",
     "cert": "صورة شهادة الصف التاسع غير واضحة، يرجى رفع صورة أوضح",
     "seat": "رقم الجلوس غير ظاهر في صورة الشهادة",
@@ -238,6 +239,17 @@ def review_registration(reg_id, decision, reviewer, reason=None):
             "UPDATE registrations SET status = %s, reviewed_at = now(), "
             "reviewed_by = %s, reject_reason = %s "
             "WHERE id = %s AND status = 'pending' RETURNING id",
+            (decision, reviewer, reason, reg_id),
+        )
+        return cur.fetchone() is not None
+
+
+def set_decision(reg_id, decision, reviewer, reason=None):
+    """يغيّر القرار في أي وقت، حتى لو سبق اتخاذه."""
+    with db() as cur:
+        cur.execute(
+            "UPDATE registrations SET status = %s, reviewed_at = now(), "
+            "reviewed_by = %s, reject_reason = %s WHERE id = %s RETURNING id",
             (decision, reviewer, reason, reg_id),
         )
         return cur.fetchone() is not None
@@ -500,6 +512,7 @@ def reason_keyboard(reg_id):
     return {
         "inline_keyboard": [
             [{"text": "📷 الصورة الشخصية غير واضحة", "callback_data": f"rej:{reg_id}:photo"}],
+            [{"text": "🚫 الصورة ليست لوجه إنسان", "callback_data": f"rej:{reg_id}:notperson"}],
             [{"text": "🪄 الصورة معدلة بفلتر أو ذكاء اصطناعي", "callback_data": f"rej:{reg_id}:ai"}],
             [{"text": "📄 شهادة التاسع غير واضحة", "callback_data": f"rej:{reg_id}:cert"}],
             [{"text": "🔢 رقم الجلوس غير ظاهر", "callback_data": f"rej:{reg_id}:seat"}],
@@ -538,7 +551,7 @@ def rebuild_review_text(original, status_label, reason=None, reviewer=None):
     return "\n".join(kept)
 
 
-# ===== معالجة القرارات =====
+# ===== معالجة القرارات من الأزرار =====
 
 def apply_decision(callback_id, message, reviewer, reg_id, decision, reason, answer_text):
     if not review_registration(reg_id, decision, reviewer, reason):
@@ -676,10 +689,17 @@ def handle_reason_reply(message):
     return True
 
 
-def handle_admin_command(chat_id, command):
+# ===== أوامر المشرفين =====
+
+def handle_admin_command(chat_id, text, reviewer):
+    parts = text.split()
+    command = parts[0].split("@")[0].lower()
+    args = parts[1:]
+
     if command == "/stats":
         total, today, counts = get_stats()
-        text = (
+        send_message(
+            chat_id,
             "📊 إحصائيات التسجيل\n\n"
             f"الإجمالي: {total}\n"
             f"اليوم: {today}\n\n"
@@ -687,16 +707,54 @@ def handle_admin_command(chat_id, command):
             f"مقبول: {counts.get('approved', 0)}\n"
             f"مرفوض: {counts.get('rejected', 0)}"
         )
-        send_message(chat_id, text)
+        return True
+
+    if command in ("/approve", "/reject"):
+        if not args or not args[0].isdigit():
+            send_message(
+                chat_id,
+                "الاستخدام:\n"
+                "/approve رقم_التسجيل\n"
+                "/reject رقم_التسجيل [سبب]\n\n"
+                "مثال: /reject 12 notperson"
+            )
+            return True
+
+        reg_id = int(args[0])
+
+        if get_row(reg_id) is None:
+            send_message(chat_id, f"لم يتم العثور على التسجيل #{reg_id}")
+            return True
+
+        if command == "/approve":
+            set_decision(reg_id, "approved", reviewer)
+            send_message(chat_id, f"تم قبول التسجيل #{reg_id} ✅")
+            return True
+
+        rest = args[1:]
+        reason = None
+
+        # إن كتبت مفتاح سبب جاهز نستخدم نصه، وإلا نأخذ النص الذي كتبته
+        if rest and rest[0] in REJECT_REASONS:
+            reason = REJECT_REASONS[rest[0]]
+        elif rest:
+            reason = " ".join(rest)[:300]
+
+        set_decision(reg_id, "rejected", reviewer, reason)
+
+        extra = f"\nالسبب: {reason}" if reason else ""
+        send_message(chat_id, f"تم رفض التسجيل #{reg_id} ❌{extra}")
         return True
 
     if command in ("/help", "/start"):
         send_message(
             chat_id,
             "أوامر المشرفين:\n"
-            "/stats: عرض الإحصائيات\n\n"
-            "كل تسجيل جديد يصل مع زري القبول والرفض.\n"
-            "عند الرفض تختار سبباً جاهزاً، أو تكتب سبباً بالرد على الرسالة."
+            "/stats: عرض الإحصائيات\n"
+            "/approve رقم: قبول تسجيل\n"
+            "/reject رقم [سبب]: رفض تسجيل\n\n"
+            "أسباب جاهزة: photo, notperson, ai, cert, seat, data\n"
+            "رقم التسجيل يظهر في الرسالة بعد علامة #"
         )
         return True
 
@@ -902,7 +960,9 @@ def telegram_webhook():
 
     chat = message.get("chat", {})
     chat_id = chat.get("id")
-    user_id = message.get("from", {}).get("id")
+    user = message.get("from", {})
+    user_id = user.get("id")
+    reviewer = user.get("first_name") or str(user_id)
     text = (message.get("text") or "").strip()
 
     try:
@@ -912,8 +972,7 @@ def telegram_webhook():
                     return jsonify(ok=True)
 
             if text.startswith("/"):
-                command = text.split()[0].split("@")[0].lower()
-                if handle_admin_command(chat_id, command):
+                if handle_admin_command(chat_id, text, reviewer):
                     return jsonify(ok=True)
 
         if chat.get("type") == "private":
